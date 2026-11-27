@@ -47,7 +47,7 @@ graph TD
 1. Master prompts for `k` (number of processes), `m` (max virtual pages per process), and `f` (total physical frames).
 2. Master creates 3 shared-memory segments (page table, free-frame list, per-process page-count map) and 3 message queues (ready queue, MMU→Scheduler, Process↔MMU), and zero-initializes them.
 3. Master forks+execs the Scheduler and the MMU, passing IPC ids as command-line arguments.
-4. Master randomly assigns each process a virtual address-space size (1..m pages) and pre-allocates it a proportional share of the physical frames up front (with a fallback to guarantee at least one frame each) — this is done so processes don't all fault immediately on their first access.
+4. Master randomly assigns each process a virtual address-space size (1..m pages) and pre-allocates frames up front: one frame per process first (local replacement needs at least one frame of its own to evict, hence the input check `f >= k`), then the remaining `f - k` frames in proportion to each process's page count, capped so no process gets more frames than it has pages and the total never exceeds `f`. Pre-loading means processes don't all fault on their first access, so strictly this is demand paging with an initial pre-load, not *pure* demand paging.
 5. For each process, Master generates a random reference string of page numbers (length scaled to its address space), with a **5% chance per reference** of deliberately generating an out-of-range page number to exercise the illegal-access path. It then forks+execs the Process binary with that string and staggers spawns by 250ms.
 6. Master blocks (via `sigsuspend`) until the Scheduler signals that every process has terminated, then sends `SIGINT` to the Scheduler and MMU, detaches and destroys all shared memory and message queues, and exits.
 
@@ -62,7 +62,7 @@ The MMU keeps a global logical clock (`timestamp`, incremented once per serviced
 - **Fault, free frame available**: the first free frame found in the free-frame list is claimed for the page — no eviction needed.
 - **Fault, memory full**: the MMU scans only the *faulting process's own* resident pages (this is what makes the LRU **local** rather than global) and evicts whichever one has the largest `timestamp - pageTimeStamp[i][j]`, i.e. the one least recently touched, freeing its frame for the new page.
 
-After a fault the process is told to pause (`-1`) and the Scheduler re-queues it once the MMU signals the fault is resolved; on a hit the process moves straight to its next reference without going back through the Scheduler.
+After a fault the process is told to pause (`-1`) and the Scheduler re-queues it once the MMU signals the fault is resolved. When the process is dispatched again it **re-issues the same page reference** (now a hit), the way a real CPU restarts the faulting instruction; this also refreshes the page's LRU timestamp. On a hit the process moves straight to its next reference without going back through the Scheduler. Every newly loaded page is stamped with the current time, whether it went into a free frame or replaced a victim, so a page that was just brought in is never mistaken for the least recently used one.
 
 ```mermaid
 flowchart TD
@@ -108,7 +108,7 @@ sequenceDiagram
         M-->>P: MQ3 — (-1, wait)
         M->>S: MQ2 — 1 (fault handled)
         S->>S: re-enqueue pid on MQ1
-        Note over P: sigsuspend (blocked) until next dispatch
+        Note over P: sigsuspend (blocked) until next dispatch,<br/>then re-issues the same page (hit)
     else illegal reference
         M-->>P: MQ3 — (-2, terminate)
         M->>S: MQ2 — 2 (done)
@@ -127,6 +127,7 @@ sequenceDiagram
 Coordination between the Scheduler and the waiting Processes/Master is done with `SIGUSR1`, but naively doing `if (flag == 0) pause();` has a lost-wakeup race: if the signal arrives in the gap between checking `flag` and calling `pause()`, the wakeup is lost and the process blocks forever.
 
 This implementation closes that gap in `master.c` and `process.c` by:
+0. Installing the handler with `sigaction()` and keeping the flag it sets as `volatile sig_atomic_t`, so the compiler re-reads it after every wakeup instead of caching it in a register.
 1. Explicitly resetting any inherited signal mask right after `execlp()` (masks survive `exec`, so a blocked signal in the Master could otherwise silently propagate to a child that assumes it's unblocked).
 2. Blocking `SIGUSR1` with `sigprocmask(SIG_BLOCK, ...)` before checking the flag.
 3. Waiting with `sigsuspend()` instead of `pause()`, which atomically unblocks the signal and sleeps in one step — so a signal delivered right up to the last instant is still observed.
@@ -150,6 +151,8 @@ The MMU and Scheduler, by contrast, end their lives with a plain `pause()`, sinc
 | **SIGUSR1**                               | —          | Scheduler → Process/Master: dispatch / all-done wakeup (see above). |
 | **SIGINT**                                | —          | Master → Scheduler, MMU: unconditional shutdown once the run is over. |
 
+All IPC objects are created with `IPC_PRIVATE` rather than an `ftok()` key: the ids are passed to the children on the command line anyway, and a private key means two users (or two runs) on the same shared Linux server can never collide on the same segment or queue.
+
 All shared memory and message queues are destroyed (`shmctl`/`msgctl` with `IPC_RMID`) by the Master during shutdown, so a normal run leaves nothing behind in the kernel's IPC tables. (A run killed abruptly, e.g. `kill -9` on the Master, will leak these — check with `ipcs` and clean up with `ipcrm` if that happens.)
 
 ---
@@ -169,7 +172,7 @@ make
 ```bash
 ./master
 ```
-You'll be prompted for the scale of the run:
+You'll be prompted for the scale of the run (`f` must be at least `k`, so every process can own a frame):
 ```text
 Enter the total number of processes: 5
 Enter Virtual address space (Max pages per process): 10
@@ -177,7 +180,7 @@ Enter physical address space (Total frames): 20
 ```
 Master, Scheduler, and MMU log progress to stdout as they run; the MMU additionally writes a structured event log — global reference ordering, page faults, invalid references, and final per-process fault/error counts — to `result.txt` in the working directory.
 
-`result.txt` is opened with `O_TRUNC` (`mmu.c`), so **every run overwrites it completely** — it's a snapshot of the most recent run only, not an append-only log. A [`result.txt`](result.txt) from a real 4-process/8-page/5-frame run is committed to this repo as a worked example of the output format (hits, a fault-driven eviction under memory pressure, a clean completion, and two illegal-reference terminations all show up in it); running `./master` yourself will replace it locally with your own run.
+`result.txt` is opened with `O_TRUNC` (`mmu.c`), so **every run overwrites it completely** — it's a snapshot of the most recent run only, not an append-only log. A [`result.txt`](result.txt) from a real run is committed to this repo as a worked example of the output format (hits, faults, re-issued references after a fault, clean completions and illegal-reference terminations); running `./master` yourself will replace it locally with your own run.
 
 ### Clean
 ```bash
@@ -189,6 +192,7 @@ Removes the built binaries and `result.txt`.
 
 ## Design notes worth knowing
 
-- Argument buffers (reference strings, numeric args passed via `execlp`) use a fixed `STR_SIZE` of 5000 chars; a very large `k`/`m` combination could in principle overflow this.
+- Argument buffers (reference strings, numeric args passed via `execlp`) use a fixed `STR_SIZE` of 5000 chars; the Master checks the length before appending and truncates the reference string (with a warning) rather than overflowing for very large `m`.
+- The 5% illegal-access probability is **per reference**, not per process: a reference string of length `x` contains at least one illegal page with probability `1 - 0.95^x` (about 64% for `x = 20`), and the first illegal reference terminates the process.
 - "Illegal access" handling is a manual bounds check in the MMU (`page_num >= num_page`), not an actual trapped `SIGSEGV` — it emulates the *consequence* of an out-of-bounds access, not the hardware mechanism.
 - Shared memory is accessed without locks, but this is safe here only because the MMU is the single serializing consumer of all page-table/free-frame-list writes (one process, one message queue, one request at a time) — it is not a general-purpose concurrency-safe design.
