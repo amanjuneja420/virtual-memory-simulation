@@ -1,16 +1,19 @@
+CC      = gcc
+CFLAGS  = -Wall -Wextra -O2
+
 all: master sched mmu process
 
-master: Master.c
-	gcc Master.c -o master
+master: master.c
+	$(CC) $(CFLAGS) master.c -o master
 
 sched: sched.c
-	gcc sched.c -o sched
+	$(CC) $(CFLAGS) sched.c -o sched
 
-mmu: MMU.c
-	gcc MMU.c -o mmu
+mmu: mmu.c
+	$(CC) $(CFLAGS) mmu.c -o mmu
 
 process: process.c
-	gcc process.c -o process
+	$(CC) $(CFLAGS) process.c -o process
 
 clean:
-	rm -f master sched mmu process result.txt
+	rm -f master sched mmu process
