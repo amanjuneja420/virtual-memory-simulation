@@ -141,44 +141,7 @@ int main() {
     }
 
     // =========================================================================
-    // 2. MODULE SPAWNING (Scheduler & MMU)
-    // =========================================================================
-    
-    pid_t sched_pid, mmu_pid;
-
-    if ((sched_pid = fork()) == 0) { 
-        char MQ1_str[STR_SIZE], MQ2_str[STR_SIZE], num_process_str[STR_SIZE];
-        sprintf(MQ1_str, "%d", MQ1_id);
-        sprintf(MQ2_str, "%d", MQ2_id);
-        sprintf(num_process_str, "%d", k);
-        execlp("./sched", "./sched", MQ1_str, MQ2_str, num_process_str, NULL);
-        // execlp only returns on failure. Without _exit() here, this child
-        // would otherwise fall through and keep running the rest of main()
-        // as a rogue second Master -- forking its own children and racing
-        // the real Master's IPC cleanup.
-        perror("execlp: ./sched");
-        _exit(EXIT_FAILURE);
-    }
-    
-    if ((mmu_pid = fork()) == 0) { 
-        char SM1_str[STR_SIZE], SM2_str[STR_SIZE], SM3_str[STR_SIZE], MQ2_str[STR_SIZE], MQ3_str[STR_SIZE], k_str[STR_SIZE], m_str[STR_SIZE], f_str[STR_SIZE];
-        sprintf(SM1_str, "%d", SM1_id);
-        sprintf(SM2_str, "%d", SM2_id);
-        sprintf(SM3_str, "%d", SM3_id);
-        sprintf(MQ2_str, "%d", MQ2_id);
-        sprintf(MQ3_str, "%d", MQ3_id);
-        sprintf(k_str, "%d", k);
-        sprintf(m_str, "%d", m);
-        sprintf(f_str, "%d", f);
-
-        // Submits MMU binary to the current environment configuration
-        execlp("./mmu", "./mmu", MQ2_str, MQ3_str, SM1_str, SM2_str, SM3_str, k_str, m_str, f_str, NULL);
-        perror("execlp: ./mmu");
-        _exit(EXIT_FAILURE);
-    }
-
-    // =========================================================================
-    // 3. PROPORTIONAL FRAME PRE-ALLOCATION
+    // 2. PROPORTIONAL FRAME PRE-ALLOCATION
     // =========================================================================
     
     int total_pages = 0;
@@ -212,6 +175,48 @@ int main() {
             free_frame_list[frame_cnt] = 0;
             frame_cnt++;
         }
+    }
+
+    // =========================================================================
+    // 3. MODULE SPAWNING (Scheduler & MMU)
+    // =========================================================================
+    // Done only after pre-allocation: the MMU reads the page table once at
+    // startup to seed its LRU timestamps, so it must see the finished table.
+    // (Previously it was forked first and that read raced Master's writes.)
+    // =========================================================================
+    // =========================================================================
+    
+    pid_t sched_pid, mmu_pid;
+
+    if ((sched_pid = fork()) == 0) { 
+        char MQ1_str[STR_SIZE], MQ2_str[STR_SIZE], num_process_str[STR_SIZE];
+        sprintf(MQ1_str, "%d", MQ1_id);
+        sprintf(MQ2_str, "%d", MQ2_id);
+        sprintf(num_process_str, "%d", k);
+        execlp("./sched", "./sched", MQ1_str, MQ2_str, num_process_str, NULL);
+        // execlp only returns on failure. Without _exit() here, this child
+        // would otherwise fall through and keep running the rest of main()
+        // as a rogue second Master -- forking its own children and racing
+        // the real Master's IPC cleanup.
+        perror("execlp: ./sched");
+        _exit(EXIT_FAILURE);
+    }
+    
+    if ((mmu_pid = fork()) == 0) { 
+        char SM1_str[STR_SIZE], SM2_str[STR_SIZE], SM3_str[STR_SIZE], MQ2_str[STR_SIZE], MQ3_str[STR_SIZE], k_str[STR_SIZE], m_str[STR_SIZE], f_str[STR_SIZE];
+        sprintf(SM1_str, "%d", SM1_id);
+        sprintf(SM2_str, "%d", SM2_id);
+        sprintf(SM3_str, "%d", SM3_id);
+        sprintf(MQ2_str, "%d", MQ2_id);
+        sprintf(MQ3_str, "%d", MQ3_id);
+        sprintf(k_str, "%d", k);
+        sprintf(m_str, "%d", m);
+        sprintf(f_str, "%d", f);
+
+        // Submits MMU binary to the current environment configuration
+        execlp("./mmu", "./mmu", MQ2_str, MQ3_str, SM1_str, SM2_str, SM3_str, k_str, m_str, f_str, NULL);
+        perror("execlp: ./mmu");
+        _exit(EXIT_FAILURE);
     }
 
     // =========================================================================
