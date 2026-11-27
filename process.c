@@ -14,14 +14,14 @@
 #include <sys/msg.h>
 #include <unistd.h>
 
-/// @brief Flag to track if the SIGUSR1 signal has been received.
-int signal_msg = 0;
+/// @brief Set to 1 by the SIGUSR1 handler (volatile sig_atomic_t: shared with a handler).
+volatile sig_atomic_t signal_msg = 0;
 
 /**
  * @brief Signal handler for SIGUSR1.
  * 
  * Sets the signal_msg flag to 1 when the Scheduler signals the process
- * to resume execution, and re-registers the handler.
+ * to resume execution. Installed with sigaction, so it stays installed.
  * 
  * @param sig The signal number.
  */
@@ -29,7 +29,6 @@ void signalHandler(int sig) {
     if (sig == SIGUSR1) {
         signal_msg = 1;
     }
-    signal(SIGUSR1, signalHandler);
 }
 
 /**
@@ -89,7 +88,11 @@ int main(int argc, char *argv[]) {
     msg.message.pid = process_id;
 
     // Register signal handler for synchronization
-    signal(SIGUSR1, signalHandler);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = signalHandler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, NULL);
 
     // Clear any signal mask inherited across fork()/exec() from the Master
     // process first -- exec() preserves the caller's blocked-signal set, so
@@ -134,8 +137,11 @@ int main(int argc, char *argv[]) {
         } else if (pgf_msg.message.data == -1) {
             // Page Fault: MMU is loading the page. Wait for Scheduler's signal.
             waitForWakeup(&orig_set);
-            // Page is now resident in memory, proceed to the next request.
-            token = strtok(NULL, ","); 
+            // Page is now resident. Do NOT advance the token: re-issue the
+            // same reference, as the spec requires ("saves the current
+            // element ... for continuing its execution") and as a real CPU
+            // restarts the faulting instruction. The retry is a hit, which
+            // also refreshes the page's LRU timestamp.
         } else if (pgf_msg.message.data == -2) {
             // Invalid Page Reference: MMU sent a termination signal.
             exit(EXIT_SUCCESS); 

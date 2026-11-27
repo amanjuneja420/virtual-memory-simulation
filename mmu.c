@@ -73,7 +73,11 @@ void PageFaultHandler(int p_i, int m, int f, int page_num, pageTable *page_table
         if (free_frame_list[i] == 1) { 
             page_table[p_i * m + page_num].frame_no = i;
             page_table[p_i * m + page_num].valid = 1;
-            free_frame_list[i] = 0; 
+            free_frame_list[i] = 0;
+            // Stamp the newly loaded page. Without this it keeps its old
+            // stamp (-1 if never loaded), looks "oldest", and becomes the
+            // first victim of the next eviction -- the opposite of LRU.
+            pageTimeStamp[p_i][page_num] = timestamp;
             return;
         }
     }
@@ -95,12 +99,18 @@ void PageFaultHandler(int p_i, int m, int f, int page_num, pageTable *page_table
     }
 
     // Swap the victim page (lruPage) with the requested page.
-    if (maxDiff != -1) {
-        page_table[p_i * m + page_num].frame_no = page_table[p_i * m + lruPage].frame_no;
-        page_table[p_i * m + lruPage].valid = 0;
-        page_table[p_i * m + page_num].valid = 1;
-        pageTimeStamp[p_i][page_num] = timestamp;
+    // maxDiff == -1 means this process holds no frames at all, so local
+    // replacement has no victim. Master guarantees every process at least
+    // one frame (f >= k), so this should never happen; report it if it does.
+    if (maxDiff == -1) {
+        fprintf(stderr, "MMU: process index %d has no resident page to evict\n", p_i);
+        return;
     }
+
+    page_table[p_i * m + page_num].frame_no = page_table[p_i * m + lruPage].frame_no;
+    page_table[p_i * m + lruPage].valid = 0;
+    page_table[p_i * m + page_num].valid = 1;
+    pageTimeStamp[p_i][page_num] = timestamp;
 }
 
 int main(int argc, char *argv[]) {

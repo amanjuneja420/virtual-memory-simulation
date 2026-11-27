@@ -21,7 +21,9 @@
 
 const int STR_SIZE = 5000;
 const float PROB_ILLEGAL = 0.05; ///< Probability factor for invalid page generation.
-int waitSched = 1;               ///< Semaphore-like flag for synchronization.
+/// Set to 0 by the SIGUSR1 handler. volatile sig_atomic_t: written in a signal
+/// handler and read in main(), so the compiler must not cache it in a register.
+volatile sig_atomic_t waitSched = 1;
 
 /**
  * @brief Represents an entry in the Page Table.
@@ -62,8 +64,20 @@ int main() {
     printf("Enter physical address space (Total frames): ");
     if(scanf("%d", &f) != 1) return 1;
 
-    // Register synchronization handler for process completion
-    signal(SIGUSR1, signalHandler);
+    // Local replacement means a process can only ever evict its own pages,
+    // so each process must own at least one frame: require f >= k.
+    if (k <= 0 || m <= 0 || f <= 0 || f < k) {
+        fprintf(stderr, "Need k, m, f > 0 and f >= k (each process needs at least one frame)\n");
+        return 1;
+    }
+
+    // Register synchronization handler for process completion.
+    // sigaction (not signal) gives well-defined, persistent handler semantics.
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = signalHandler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR1, &sa, NULL);
 
     // NOTE: SIGUSR1 is deliberately NOT blocked here yet. fork() copies the
     // caller's signal mask and execve() preserves it, so blocking SIGUSR1
@@ -77,28 +91,30 @@ int main() {
     // =========================================================================
     
     // Shared Memory 1: Global Page Table Matrix
-    key_t SM1_key = ftok("/tmp", 100);
-    int SM1_id = shmget(SM1_key, k * m * sizeof(pageTable), IPC_CREAT | 0666);
+    int SM1_id = shmget(IPC_PRIVATE, k * m * sizeof(pageTable), IPC_CREAT | 0666);
 
     // Shared Memory 2: Physical Free Frame List
-    key_t SM2_key = ftok("/tmp", 101);
-    int SM2_id = shmget(SM2_key, f * sizeof(int), IPC_CREAT | 0666);
+    int SM2_id = shmget(IPC_PRIVATE, f * sizeof(int), IPC_CREAT | 0666);
 
     // Shared Memory 3: Process Configuration Mapping
-    key_t SM3_key = ftok("/tmp", 102);
-    int SM3_id = shmget(SM3_key, k * sizeof(pageMap), IPC_CREAT | 0666);
+    int SM3_id = shmget(IPC_PRIVATE, k * sizeof(pageMap), IPC_CREAT | 0666);
 
     // Message Queue 1: Scheduler Ready Queue
-    key_t MQ1_key = ftok("/tmp", 103);
-    int MQ1_id = msgget(MQ1_key, IPC_CREAT | 0666);
+    int MQ1_id = msgget(IPC_PRIVATE, IPC_CREAT | 0666);
 
     // Message Queue 2: MMU to Scheduler Control Channel
-    key_t MQ2_key = ftok("/tmp", 104);
-    int MQ2_id = msgget(MQ2_key, IPC_CREAT | 0666);
+    int MQ2_id = msgget(IPC_PRIVATE, IPC_CREAT | 0666);
 
     // Message Queue 3: Process to MMU Translation Channel
-    key_t MQ3_key = ftok("/tmp", 105);
-    int MQ3_id = msgget(MQ3_key, IPC_CREAT | 0666);
+    int MQ3_id = msgget(IPC_PRIVATE, IPC_CREAT | 0666);
+
+    // IPC_PRIVATE always creates a fresh object, so two users (or two runs)
+    // on the same machine can never collide on an ftok() key. The ids are
+    // handed to the children on the command line, so no shared key is needed.
+    if (SM1_id < 0 || SM2_id < 0 || SM3_id < 0 || MQ1_id < 0 || MQ2_id < 0 || MQ3_id < 0) {
+        perror("shmget/msgget");
+        return 1;
+    }
 
     // Attach segments for Master-level initialization
     pageTable *page_table = (pageTable *)shmat(SM1_id, NULL, 0);
@@ -176,25 +192,23 @@ int main() {
     }
 
     int frame_cnt = 0;
-    
-    // Distribute physical frames proportionally to required virtual pages
-    for (int i = 0; i < k; i++) {
-        if (frame_cnt >= f) break;
-        
-        int num_frames = (page_map[i].num_page * f) / total_pages;
 
-        // Force mapping initialization for the computed subset
-        for (int j = 0; j < num_frames; j++) {
+    // Distribute physical frames proportionally to required virtual pages.
+    // Every process first gets 1 frame (local replacement needs at least one
+    // frame of its own to evict), then the remaining f - k frames are shared
+    // in proportion to m_i. Two bounds keep this safe:
+    //   - the total never exceeds f (the old "at least one" fallback could
+    //     push frame_cnt past f and write past the end of SM2), and
+    //   - a process never gets more frames than it has pages (when f > total
+    //     pages, the old formula wrote into the next process's page table).
+    int spare = f - k;
+    for (int i = 0; i < k; i++) {
+        int num_frames = 1 + (page_map[i].num_page * spare) / total_pages;
+        if (num_frames > page_map[i].num_page) num_frames = page_map[i].num_page;
+
+        for (int j = 0; j < num_frames && frame_cnt < f; j++) {
             page_table[i * m + j].frame_no = frame_cnt;
             page_table[i * m + j].valid = 1;
-            free_frame_list[frame_cnt] = 0; 
-            frame_cnt++;
-        }
-
-        // Failsafe: Guarantee at least a single frame per process
-        if (num_frames == 0) {
-            page_table[i * m].frame_no = frame_cnt;
-            page_table[i * m].valid = 1;
             free_frame_list[frame_cnt] = 0;
             frame_cnt++;
         }
@@ -228,6 +242,11 @@ int main() {
             else
                 sprintf(page_no_str, "%d,", page_no);
                 
+            if (strlen(ref_str) + strlen(page_no_str) >= (size_t)STR_SIZE) {
+                fprintf(stderr, "Reference string too long for STR_SIZE; truncating\n");
+                if (ref_str[strlen(ref_str) - 1] == ',') ref_str[strlen(ref_str) - 1] = '\0';
+                break;
+            }
             strcat(ref_str, page_no_str);
         }
 
